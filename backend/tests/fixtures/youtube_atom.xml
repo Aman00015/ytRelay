@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015">
+  <link rel="hub" href="https://pubsubhubbub.appspot.com"/>
+  <link rel="self" href="https://www.youtube.com/xml/feeds/videos.xml?channel_id=UC_x5XG1OV2P6uZZ5FSM9Ttw"/>
+  <title>YouTube video feed</title>
+  <updated>2026-01-10T19:03:00Z</updated>
+  <entry>
+    <id>yt:video:aqz-KE-bpKQ</id>
+    <yt:videoId>aqz-KE-bpKQ</yt:videoId>
+    <yt:channelId>UC_x5XG1OV2P6uZZ5FSM9Ttw</yt:channelId>
+    <title>The Making of a Moment</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=aqz-KE-bpKQ"/>
+    <author><name>Studio North</name><uri>https://www.youtube.com/channel/UC_x5XG1OV2P6uZZ5FSM9Ttw</uri></author>
+    <published>2026-01-10T19:00:00Z</published>
+    <updated>2026-01-10T19:03:00Z</updated>
+  </entry>
+</feed>

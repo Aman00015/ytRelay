@@ -1,0 +1,33 @@
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Generate .env with python scripts/init_env.py}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Generate .env with python scripts/init_env.py}
+    volumes:
+      - relay-data:/data
+    ports:
+      - "127.0.0.1:${YTRELAY_API_PORT:-8000}:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${YTRELAY_UI_PORT:-5173}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO", "/dev/null", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+volumes:
+  relay-data:

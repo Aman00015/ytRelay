@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.vite/
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+.env.*
+!.env.example
+data/
+*.sqlite*
+playwright-report/
+test-results/

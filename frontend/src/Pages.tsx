@@ -119,12 +119,13 @@ export function IntegrationsPage({ workflows, edit, add, preferences }: Pick<Wor
       {platforms.map(platform => {
         const destination = workflow?.destinations[platform]
         return <article className="integration-card" key={platform}><Tile node={platform} large /><h2>{nodeInfo[platform].title}</h2>
-          <p>{publicDemo ? (destination?.configured ? 'Preconfigured demo destination' : 'Demo destination unavailable')
+          <p>{destination?.personal ? 'Using credentials saved in your workspace.'
+            : destination?.preconfigured ? 'Using a preconfigured demo destination.'
             : platform === 'discord' ? 'Copy an incoming webhook from the channel’s Integrations settings.' : 'Create a bot in BotFather. Add it to the channel with permission to post, then enter the bot token and chat ID.'}</p>
           <div><Badge status={destination?.tested_at ? 'delivered' : destination?.configured ? 'configured' : 'inactive'}>
             {destination?.tested_at ? 'Test confirmed' : destination?.configured ? 'Configured' : 'Needs setup'}
           </Badge></div>
-          <Button onClick={() => workflow ? edit(workflow, platform) : add()}>{publicDemo ? 'Open destination' : workflow ? 'Configure and test' : 'Create workflow'} <ArrowRight size={14} /></Button>
+          <Button onClick={() => workflow ? edit(workflow, platform) : add()}>{workflow ? 'Configure and test' : 'Create workflow'} <ArrowRight size={14} /></Button>
         </article>
       })}
     </div>

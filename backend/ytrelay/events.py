@@ -24,15 +24,18 @@ def stamp() -> str:
 
 
 def create_execution(db: Session, workflow: Workflow, event: VideoEvent, settings: Settings | None = None,
-                     workspace: DemoWorkspace | None = None) -> Execution:
-    destinations = list(db.scalars(select(Destination).where(
+                     workspace: DemoWorkspace | None = None, *, platform: str | None = None) -> Execution:
+    query = select(Destination).where(
         Destination.workflow_id == workflow.id, Destination.enabled.is_(True),
-    )))
+    )
+    if platform:
+        query = query.where(Destination.platform == platform)
+    destinations = list(db.scalars(query))
     steps = {}
     if workspace and settings:
-        destinations = [dest for dest in destinations if dest.platform in settings.demo_destinations]
+        destinations = [dest for dest in destinations if dest.secret or dest.platform in settings.demo_destinations]
         reason = (demo.reserve_delivery(db, settings, workspace, event) if destinations else
-                  "No preconfigured demo destination is enabled. No external notification was sent.")
+                  "No configured destination is enabled for this run. No external notification was sent.")
         steps[demo.DELIVERY_STEP] = {"mode": "dry_run" if reason else "live", "reason": reason}
         if reason:
             destinations = []
@@ -96,11 +99,11 @@ def sample_event(workflow: Workflow | None = None) -> VideoEvent:
 
 
 def queue_test(db: Session, workflow: Workflow, settings: Settings | None = None,
-               workspace: DemoWorkspace | None = None) -> Execution:
+               workspace: DemoWorkspace | None = None, *, platform: str | None = None) -> Execution:
     event = sample_event(workflow)
     db.add(event)
     db.flush()
-    return create_execution(db, workflow, event, settings, workspace)
+    return create_execution(db, workflow, event, settings, workspace, platform=platform)
 
 
 def get_deliveries(db: Session, execution_id: int) -> list[Delivery]:
@@ -206,6 +209,7 @@ async def process_delivery(session, client, settings: Settings, delivery_id: int
             stop_delivery(db, delivery, "The saved destination or workflow changed before delivery.")
             return
         message = execution.message
+        config = None
         if delivery_policy:
             workspace = db.scalar(select(DemoWorkspace).where(DemoWorkspace.workflow_id == workflow.id))
             if not workspace or workspace.expires_at <= now() or (event.source != "test" and not demo.monitoring(workspace)):
@@ -215,7 +219,7 @@ async def process_delivery(session, client, settings: Settings, delivery_id: int
             reason = None
             if not settings.public_demo_mode or not settings.demo_live_delivery_enabled:
                 reason = demo.LIVE_OFF
-            elif not config:
+            elif not dest.secret and not config:
                 reason = "The demo destination is no longer configured."
             if reason:
                 delivery.status, delivery.error = "skipped", reason
@@ -224,10 +228,10 @@ async def process_delivery(session, client, settings: Settings, delivery_id: int
                 reflect(db, execution)
                 return
             event, message = demo.announcement(event)
-        else:
-            if not dest.secret:
-                stop_delivery(db, delivery, "The saved destination or workflow changed before delivery.")
-                return
+        elif not dest.secret:
+            stop_delivery(db, delivery, "The saved destination or workflow changed before delivery.")
+            return
+        if dest.secret:
             try:
                 config = credentials(settings, dest)
             except (InvalidToken, ValueError):
@@ -243,3 +247,7 @@ async def process_delivery(session, client, settings: Settings, delivery_id: int
         delivery_row = db.get(Delivery, delivery_id)
         if delivery_row is not None and delivery_row.execution_id == execution.id and delivery_row.status == "sending":
             record_result(db, delivery_row, result)
+            if delivery_policy and event.source == "test" and result.status == "delivered":
+                destination = db.get(Destination, dest.id)
+                if destination and destination.revision == delivery_row.destination_revision:
+                    destination.tested_at = now()

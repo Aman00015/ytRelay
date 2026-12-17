@@ -100,6 +100,10 @@ export default function App() {
         setWorkflow(previous => previous.id === workflowId ? {
           ...previous, active: status.active, subscription: status.subscription, last_execution: status.last_execution,
           monitoring_until: status.monitoring_until,
+          destinations: {
+            discord: { ...previous.destinations.discord, tested_at: status.destinations.discord.tested_at },
+            telegram: { ...previous.destinations.telegram, tested_at: status.destinations.telegram.tested_at },
+          },
         } : previous)
         if (status.last_execution) {
           const next = await api.run(status.last_execution.id, controller.signal)
@@ -218,12 +222,13 @@ export default function App() {
     })
   }
 
-  function runTest() {
+  function runTest(platform?: Platform) {
     void perform(async () => {
       const saved = await persist()
-      const run = await api.test(saved.id!)
+      const run = await (platform ? api.testDemoConnection(saved.id!, platform) : api.test(saved.id!))
       setExecution(run)
       setWorkflow(previous => ({ ...previous, last_execution: run }))
+      if (platform) setOpenRun(run.id)
       if (run.demo_delivery) setNotice(run.demo_delivery.reason || 'Synthetic test queued for live demo delivery.')
       else setNotice(platforms.some(platform => saved.destinations[platform].configured && saved.destinations[platform].enabled)
         ? 'Synthetic test queued.' : 'Dry run queued. No notifications will be sent.')
@@ -231,6 +236,10 @@ export default function App() {
   }
 
   function testConnection(platform: Platform) {
+    if (publicDemo) {
+      runTest(platform)
+      return
+    }
     void perform(async () => {
       const saved = await persist()
       await api.testConnection(saved.id!, platform)

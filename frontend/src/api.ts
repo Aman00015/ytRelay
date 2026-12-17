@@ -52,6 +52,8 @@ export const api = {
   test: (id: number) => request<Execution>(`/workflows/${id}/test`, 'POST'),
   testConnection: (id: number, platform: Platform) =>
     request<{ status: string }>(`/workflows/${id}/destinations/${platform}/test`, 'POST'),
+  testDemoConnection: (id: number, platform: Platform) =>
+    request<Execution>(`/workflows/${id}/destinations/${platform}/test`, 'POST'),
   runs: (before?: number, signal?: AbortSignal) => request<Execution[]>(`/executions${before ? `?before=${before}` : ''}`, 'GET', undefined, signal),
   run: (id: number, signal?: AbortSignal) => request<Execution>(`/executions/${id}`, 'GET', undefined, signal),
   retry: (id: number, platform: Platform) => request<Execution>(`/executions/${id}/retry/${platform}`, 'POST'),

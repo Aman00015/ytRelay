@@ -112,29 +112,34 @@ function TemplateForm({ workflow, updateTemplate, preferences }: Pick<Props, 'wo
 function DestinationForm({ platform, workflow, credentials, busy, updateCredentials, toggle, test, select, preferences }: Props & { platform: Platform }) {
   const dest = workflow.destinations[platform]
   const changes = credentials[platform] || {}
-  const configured = dest.configured && !changes.clear
+  const publicDemo = preferences?.public_demo
+  const stored = (publicDemo ? dest.personal : dest.configured) && !changes.clear
+  const configured = changes.clear ? Boolean(dest.preconfigured) : dest.configured
+  const entered = changes.webhook_url || changes.bot_token || changes.chat_id
   const update = (values: Credentials) => updateCredentials(platform, { ...changes, ...values, clear: false })
   return <>
     <label className="switch-field"><span><strong>Send to {nodeInfo[platform].title}</strong><small>Include this destination in your workflow.</small></span>
       <input type="checkbox" role="switch" checked={dest.enabled} onChange={event => toggle(platform, event.target.checked)} /><span className="switch-track" />
     </label>
-    {preferences?.public_demo ? <div className="info-box"><Info size={16} /><div>
-      <Badge status={configured ? 'configured' : 'inactive'}>{configured ? 'Preconfigured demo destination' : 'Demo destination unavailable'}</Badge>
-      <p>{configured && preferences.live_delivery_enabled ? 'Use Run test to send a controlled notification when quota is available.' : 'You can preview this destination in a dry run.'}</p>
-    </div></div> : <>{platform === 'discord' ? <>
-      <SecretField id="webhook" label="Webhook URL" value={changes.webhook_url || ''} placeholder={configured ? '••••••••••••••••' : 'https://discord.com/api/webhooks/…'} update={webhook_url => update({ webhook_url })} />
+    {publicDemo && <div className="info-box"><Info size={16} /><div>
+      <Badge status={configured ? 'configured' : 'inactive'}>{stored ? 'Your credentials are saved' : dest.preconfigured ? 'Preconfigured demo destination' : 'No credentials saved'}</Badge>
+      <p>Credentials are saved only in your demo workspace. {preferences.live_delivery_enabled ? 'Choose Test connection to send a test to this destination.' : 'Live delivery is off. Tests run in dry-run mode.'}</p>
+    </div></div>}
+    {platform === 'discord' ? <>
+      <SecretField id="webhook" label="Webhook URL" value={changes.webhook_url || ''} placeholder={stored ? '••••••••••••••••' : 'https://discord.com/api/webhooks/…'} update={webhook_url => update({ webhook_url })} />
       <p className="field-hint">In Discord, open your channel’s Edit Channel → Integrations → Webhooks and copy the webhook URL.</p>
     </> : <>
-      <SecretField id="bot-token" label="Bot token" value={changes.bot_token || ''} placeholder={configured ? '••••••••••••••••' : 'Token from BotFather'} update={bot_token => update({ bot_token })} />
-      <SecretField id="chat-id" label="Chat ID" value={changes.chat_id || ''} placeholder={configured ? '••••••••••••••••' : '@channelname or -100…'} update={chat_id => update({ chat_id })} />
+      <SecretField id="bot-token" label="Bot token" value={changes.bot_token || ''} placeholder={stored ? '••••••••••••••••' : 'Token from BotFather'} update={bot_token => update({ bot_token })} />
+      <SecretField id="chat-id" label="Chat ID" value={changes.chat_id || ''} placeholder={stored ? '••••••••••••••••' : '@channelname or -100…'} update={chat_id => update({ chat_id })} />
       <p className="field-hint">Use <a href="https://t.me/BotFather" target="_blank" rel="noreferrer">@BotFather</a> and /newbot. Add the bot to your channel as an admin with permission to post messages.</p>
     </>}
     <div className="connection-actions">
-      <Button onClick={() => test(platform)} disabled={busy || !(configured || changes.webhook_url || changes.bot_token || changes.chat_id)}><Zap size={15} /> Test connection</Button>
-      {configured && <Button variant="ghost" onClick={() => updateCredentials(platform, { clear: true })}>Disconnect</Button>}
+      <Button onClick={() => test(platform)} disabled={busy || (publicDemo && !dest.enabled) || !(configured || entered)}><Zap size={15} /> Test connection</Button>
+      {stored && <Button variant="ghost" onClick={() => updateCredentials(platform, { clear: true })}>
+        {publicDemo ? (dest.preconfigured ? 'Use demo destination' : 'Remove credentials') : 'Disconnect'}</Button>}
     </div>
-    {dest.tested_at && configured && <p className="field-hint success-text">Test confirmed {dateLabel(dest.tested_at)}</p>}
-    </>}
+    {changes.clear && <p className="field-hint">Save the workflow to remove your saved credentials.</p>}
+    {dest.tested_at && configured && !changes.clear && !entered && <p className="field-hint success-text">Test confirmed {dateLabel(dest.tested_at)}</p>}
     <Preview template={workflow.template} channelName={workflow.channel_name} platform={platform} />
     <Button variant="ghost" onClick={() => select('formatter')}>Edit announcement <ArrowRight size={14} /></Button>
   </>

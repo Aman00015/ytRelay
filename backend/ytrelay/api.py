@@ -82,6 +82,15 @@ def status_for(db, workflow, active):
             "error": row.error if row else None}
 
 
+def show_destination(destination, preconfigured=None):
+    status = {"enabled": destination.enabled, "configured": bool(destination.secret),
+              "tested_at": timestamp(destination.tested_at)}
+    if preconfigured is not None:
+        status.update(configured=status["configured"] or preconfigured,
+                      personal=bool(destination.secret), preconfigured=preconfigured)
+    return status
+
+
 def show_workflow(db, workflow, settings=None, workspace=None):
     destinations = db.scalars(select(Destination).where(Destination.workflow_id == workflow.id))
     last = db.scalar(select(Execution).where(Execution.workflow_id == workflow.id).order_by(desc(Execution.id)).limit(1))
@@ -93,9 +102,8 @@ def show_workflow(db, workflow, settings=None, workspace=None):
         "updated_at": timestamp(workflow.updated_at), "subscription": status_for(db, workflow, active),
         "monitoring_until": timestamp(workspace.monitoring_until) if workspace and active else None,
         "last_execution": {"id": last.id, "status": last.status, "created_at": timestamp(last.created_at)} if last else None,
-        "destinations": {d.platform: {"enabled": d.enabled,
-                                     "configured": d.platform in settings.demo_destinations if workspace else bool(d.secret),
-                                     "tested_at": timestamp(d.tested_at)} for d in destinations},
+        "destinations": {d.platform: show_destination(d, d.platform in settings.demo_destinations if workspace else None)
+                         for d in destinations},
     }
 
 
@@ -192,8 +200,6 @@ async def persist_workflow(request: Request, body: WorkflowInput, workflow_id: i
             previous_id, previous_name = workflow.channel_id, workflow.channel_name
             if workflow.active and (not workspace or demo.monitoring(workspace)) and body.channel_id != previous_id:
                 raise HTTPException(409, "Deactivate the workflow before changing its channel.")
-            if workspace and any(change.model_fields_set - {"enabled"} for change in body.destinations.values()):
-                raise HTTPException(422, "Demo destination settings only accept the enabled flag.")
     channel_name = previous_name
     if body.channel_id != previous_id:
         channel_name = None
@@ -303,12 +309,16 @@ async def delete(workflow_id: int, request: Request):
     return Response(status_code=204)
 
 
-@router.post("/workflows/{workflow_id}/test", status_code=202)
-async def test_workflow(workflow_id: int, request: Request):
+def queue_workflow_test(workflow_id: int, request: Request, platform: Platform | None = None):
     with database(request).begin() as db:
         workflow = scoped_row(db, request, Workflow, workflow_id)
-        execution = events.queue_test(db, workflow, settings_for(request), demo_workspace(db, request))
+        execution = events.queue_test(db, workflow, settings_for(request), demo_workspace(db, request), platform=platform)
         return show_execution(db, execution, db.get(VideoEvent, execution.video_event_id))
+
+
+@router.post("/workflows/{workflow_id}/test", status_code=202)
+async def test_workflow(workflow_id: int, request: Request):
+    return queue_workflow_test(workflow_id, request)
 
 
 @router.post("/workflows/{workflow_id}/destinations/{platform}/test")
@@ -451,6 +461,12 @@ async def reset_demo(request: Request):
         workspace = demo_workspace(db, request)
         workflow = demo.reset_workspace(db, settings, workspace)
         return demo_bootstrap(db, settings, workflow, workspace)
+
+
+@demo_router.post("/workflows/{workflow_id}/destinations/{platform}/test", status_code=202,
+                  dependencies=[Depends(demo_scope)])
+async def test_demo_connection(workflow_id: int, platform: Platform, request: Request):
+    return queue_workflow_test(workflow_id, request, platform)
 
 
 # Only these operations have a cookie-scoped public equivalent.

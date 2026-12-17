@@ -25,6 +25,9 @@ CHANNEL = "UC_x5XG1OV2P6uZZ5FSM9Ttw"
 VIDEO = "aqz-KE-bpKQ"
 WEBHOOK = "https://discord.com/api/webhooks/" + "1" * 18 + "/" + "a" * 55
 BOT = "123456789:" + "b" * 35
+VISITOR_WEBHOOK = "https://discord.com/api/webhooks/" + "2" * 18 + "/" + "c" * 55
+VISITOR_BOT = "987654321:" + "d" * 35
+VISITOR_CHAT = "-100987654321"
 TOKEN = "a-local-pytest-workspace-token"
 ATOM = (Path(__file__).parent / "fixtures" / "youtube_atom.xml").read_bytes()
 PAST = datetime(2026, 1, 10, 19, 0, 0)
@@ -410,12 +413,11 @@ def test_public_workspace_isolated_from_other_visitors_and_admin(demo_rig):
                        destinations={"telegram": {"enabled": False}}).json()
     assert edited["channel_name"] == resolved["channel_name"] and edited["layout"]["youtube"]["x"] == 100
     assert not edited["destinations"]["telegram"]["enabled"]
-    assert save_demo(client, edited, destinations=both()).status_code == 422
+    assert save_demo(client, edited, destinations={"discord": {"webhook_url": "https://outside.example/webhook"}}).status_code == 422
     assert save_demo(client, edited, template="a" * 4001).status_code == 422
     assert client.get(demo_path(private)).status_code == 404
     assert client.get(f"/api/demo/executions/{private_run['id']}").status_code == 404
     assert client.post("/api/demo/workspace/reset", headers={"Origin": "https://outside.example"}).status_code == 403
-    assert client.post(f"{demo_path(first)}/destinations/discord/test").status_code == 404
     run = client.post(f"{demo_path(first)}/test").json()
     client.cookies.clear()
     _, second = open_demo(client)
@@ -423,6 +425,7 @@ def test_public_workspace_isolated_from_other_visitors_and_admin(demo_rig):
     assert client.get(demo_path(first)).status_code == 404
     assert save_demo(client, first, template="Attempt to edit").status_code == 404
     assert client.post(f"{demo_path(first)}/test").status_code == 404
+    assert client.post(f"{demo_path(first)}/destinations/discord/test").status_code == 404
     assert client.get(f"/api/demo/executions/{run['id']}").status_code == 404
     assert client.get("/api/demo/executions").json() == []
     assert client.get("/api/workflows", headers=admin).json()[0]["id"] == private["id"]
@@ -470,9 +473,64 @@ def test_public_live_delivery_uses_fixed_payload_and_reports_provider_outcomes(d
     assert provider.count("discord.com") == provider.count("api.telegram.org") == 1
 
 
+def test_visitor_credentials_are_scoped_and_connection_tests_share_the_live_quota(demo_rig, caplog):
+    client, state, provider = demo_rig
+    state.settings.demo_max_test_runs_per_hour = 2
+    _, first = open_demo(client)
+    first_cookie = client.cookies.get(COOKIE)
+    assert all(not dest["personal"] and dest["preconfigured"] for dest in first["destinations"].values())
+    visitor = {"discord": {"webhook_url": VISITOR_WEBHOOK},
+               "telegram": {"bot_token": VISITOR_BOT, "chat_id": VISITOR_CHAT}}
+    edited = save_demo(client, first, destinations=visitor)
+    assert edited.status_code == 200
+    assert all(dest["configured"] and dest["personal"] for dest in edited.json()["destinations"].values())
+    with state.session() as db:
+        saved = list(db.scalars(select(Destination).where(Destination.workflow_id == first["id"])))
+        assert len(saved) == 2
+        assert all(dest.secret and dest.secret.startswith("gAAAA") for dest in saved)
+
+    discord_test = client.post(f"{demo_path(first)}/destinations/discord/test")
+    assert discord_test.status_code == 202
+    drain_queue(client, state)
+    discord_result = client.get(f"/api/demo/executions/{discord_test.json()['id']}")
+    assert discord_result.json()["status"] == "delivered"
+    assert set(discord_result.json()["deliveries"]) == {"discord"}
+    assert str(provider.requests[-1].url).split("?")[0] == VISITOR_WEBHOOK
+    after_test = client.get(demo_path(first)).json()["destinations"]
+    assert after_test["discord"]["tested_at"] and not after_test["telegram"]["tested_at"]
+
+    telegram_test = client.post(f"{demo_path(first)}/destinations/telegram/test")
+    assert telegram_test.status_code == 202
+    drain_queue(client, state)
+    telegram_result = client.get(f"/api/demo/executions/{telegram_test.json()['id']}")
+    assert telegram_result.json()["status"] == "delivered"
+    assert set(telegram_result.json()["deliveries"]) == {"telegram"}
+    assert str(provider.requests[-1].url) == f"https://api.telegram.org/bot{VISITOR_BOT}/sendPhoto"
+    assert json.loads(provider.requests[-1].content)["chat_id"] == VISITOR_CHAT
+    exhausted = client.post(f"{demo_path(first)}/test").json()["demo_delivery"]
+    assert exhausted["mode"] == "dry_run" and "hourly" in exhausted["reason"]
+
+    client.cookies.clear()
+    _, second = open_demo(client)
+    assert all(not dest["personal"] for dest in second["destinations"].values())
+    assert client.get(demo_path(first)).status_code == 404
+    assert save_demo(client, first, destinations=both()).status_code == 404
+    assert state.settings.demo_destinations == {
+        "discord": {"webhook_url": WEBHOOK}, "telegram": {"bot_token": BOT, "chat_id": "-100123456789"},
+    }
+    client.cookies.clear()
+    client.cookies.set(COOKIE, first_cookie)
+    cleared = save_demo(client, first, destinations={"discord": {"clear": True}, "telegram": {"clear": True}})
+    assert all(dest["preconfigured"] and not dest["personal"] and not dest["tested_at"]
+               for dest in cleared.json()["destinations"].values())
+    responses = edited.text + discord_test.text + discord_result.text + telegram_result.text + cleared.text
+    assert all(secret not in responses + caplog.text for secret in (VISITOR_WEBHOOK, VISITOR_BOT, VISITOR_CHAT))
+
+
 def test_kill_switch_covers_queued_and_new_executions(demo_rig):
     client, state, provider = demo_rig
     _, saved = open_demo(client)
+    assert save_demo(client, saved, destinations={"discord": {"webhook_url": VISITOR_WEBHOOK}}).status_code == 200
     waiting = client.post(f"{demo_path(saved)}/test").json()
     state.settings.demo_live_delivery_enabled = False
     dry_run = client.post(f"{demo_path(saved)}/test").json()
@@ -489,7 +547,8 @@ def test_public_websub_expiry_and_global_budget_for_uploads_and_tests(demo_rig):
     state.settings.demo_max_live_runs_per_day = 1
     _, saved = open_demo(client)
     first_cookie = client.cookies.get(COOKIE)
-    assert save_demo(client, saved, channel_id=CHANNEL).status_code == 200
+    assert save_demo(client, saved, channel_id=CHANNEL,
+                     destinations={"discord": {"webhook_url": VISITOR_WEBHOOK}}).status_code == 200
     monitored = client.post(f"{demo_path(saved)}/activate").json()
     assert monitored["active"] and monitored["monitoring_until"]
     client.portal.call(reconcile, state.session, state.client, state.settings)
@@ -513,6 +572,8 @@ def test_public_websub_expiry_and_global_budget_for_uploads_and_tests(demo_rig):
     upload, = client.get("/api/demo/executions").json()
     assert upload["source"] == "websub" and upload["status"] == "delivered" and not upload["synthetic"]
     assert upload["steps"]["websub"]["status"] == "complete"
+    assert any(request.url.host == "discord.com" and str(request.url).split("?")[0] == VISITOR_WEBHOOK
+               for request in provider.requests)
     blocked = client.post(f"{demo_path(saved)}/test").json()
     assert blocked["demo_delivery"]["mode"] == "dry_run" and "daily" in blocked["demo_delivery"]["reason"]
     second_upload = xml("testing0003", now() + timedelta(seconds=3))

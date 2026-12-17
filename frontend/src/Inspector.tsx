@@ -87,7 +87,7 @@ function ChannelForm({ workflow, resolve, busy, clearChannel, preferences }: Pic
   </>
 }
 
-function TemplateForm({ workflow, updateTemplate }: Pick<Props, 'workflow' | 'updateTemplate'>) {
+function TemplateForm({ workflow, updateTemplate, preferences }: Pick<Props, 'workflow' | 'updateTemplate' | 'preferences'>) {
   const editor = useRef<HTMLTextAreaElement>(null)
   function insert(name: string) {
     const input = editor.current
@@ -104,11 +104,12 @@ function TemplateForm({ workflow, updateTemplate }: Pick<Props, 'workflow' | 'up
     <div className="tokens" aria-label="Template variables">
       {variables.map(variable => <button key={variable} type="button" title={`Insert ${variable}`} onClick={() => insert(variable)}>{`{{${variable}}}`}</button>)}
     </div>
+    {preferences?.public_demo && <p className="field-hint">Your template applies to previews and dry runs. Live demo notifications use a fixed announcement.</p>}
     <Preview template={workflow.template} channelName={workflow.channel_name} />
   </>
 }
 
-function DestinationForm({ platform, workflow, credentials, busy, updateCredentials, toggle, test, select }: Props & { platform: Platform }) {
+function DestinationForm({ platform, workflow, credentials, busy, updateCredentials, toggle, test, select, preferences }: Props & { platform: Platform }) {
   const dest = workflow.destinations[platform]
   const changes = credentials[platform] || {}
   const configured = dest.configured && !changes.clear
@@ -117,7 +118,10 @@ function DestinationForm({ platform, workflow, credentials, busy, updateCredenti
     <label className="switch-field"><span><strong>Send to {nodeInfo[platform].title}</strong><small>Include this destination in your workflow.</small></span>
       <input type="checkbox" role="switch" checked={dest.enabled} onChange={event => toggle(platform, event.target.checked)} /><span className="switch-track" />
     </label>
-    {platform === 'discord' ? <>
+    {preferences?.public_demo ? <div className="info-box"><Info size={16} /><div>
+      <Badge status={configured ? 'configured' : 'inactive'}>{configured ? 'Preconfigured demo destination' : 'Demo destination unavailable'}</Badge>
+      <p>{configured && preferences.live_delivery_enabled ? 'Use Run test to send a controlled notification when quota is available.' : 'You can preview this destination in a dry run.'}</p>
+    </div></div> : <>{platform === 'discord' ? <>
       <SecretField id="webhook" label="Webhook URL" value={changes.webhook_url || ''} placeholder={configured ? '••••••••••••••••' : 'https://discord.com/api/webhooks/…'} update={webhook_url => update({ webhook_url })} />
       <p className="field-hint">In Discord, open your channel’s Edit Channel → Integrations → Webhooks and copy the webhook URL.</p>
     </> : <>
@@ -130,6 +134,7 @@ function DestinationForm({ platform, workflow, credentials, busy, updateCredenti
       {configured && <Button variant="ghost" onClick={() => updateCredentials(platform, { clear: true })}>Disconnect</Button>}
     </div>
     {dest.tested_at && configured && <p className="field-hint success-text">Test confirmed {dateLabel(dest.tested_at)}</p>}
+    </>}
     <Preview template={workflow.template} channelName={workflow.channel_name} platform={platform} />
     <Button variant="ghost" onClick={() => select('formatter')}>Edit announcement <ArrowRight size={14} /></Button>
   </>
@@ -148,9 +153,12 @@ export default function Inspector(props: Props) {
         {isPlatform(selected) && <DestinationForm {...props} key={selected} platform={selected} />}
         {selected === 'websub' && <>
           <div className="info-box"><Info size={17} /><div><strong>Google WebSub</strong><Badge status={workflow.subscription.status} /></div></div>
-          {workflow.subscription.expires_at && <p className="field-hint">Lease expires {dateLabel(workflow.subscription.expires_at)}. ytRelay renews it automatically.</p>}
+          {workflow.monitoring_until && <p className="field-hint">Demo monitoring ends {dateLabel(workflow.monitoring_until)}.</p>}
+          {workflow.subscription.expires_at && <p className="field-hint">Google lease expires {dateLabel(workflow.subscription.expires_at)}.</p>}
           {workflow.subscription.error && <div className="inline-error">{workflow.subscription.error}</div>}
-          <p className="field-hint">{preferences?.websub_available ? 'Google verifies the callback after activation. RSS also checks for missed uploads.' : 'Set PUBLIC_BASE_URL to your backend HTTPS address to receive push events.'}</p>
+          <p className="field-hint">{preferences?.websub_available ? 'Google verifies the callback after activation. RSS also checks for missed uploads.'
+            : preferences?.public_demo ? 'Monitoring requires a deployed HTTPS callback. You can still run a synthetic test.'
+            : 'Set PUBLIC_BASE_URL to your backend HTTPS address to receive push events.'}</p>
         </>}
         {selected === 'filter' && <div className="info-box">
           <Info size={17} /><div><strong>Always enabled</strong><p>Each video runs once per workflow. The filter skips uploads present at activation and updates to videos already seen.</p></div>

@@ -7,8 +7,9 @@ from cryptography.fernet import InvalidToken
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import demo
 from .config import Settings
-from .models import Delivery, Destination, Execution, VideoEvent, Workflow, now
+from .models import Delivery, DemoWorkspace, Destination, Execution, VideoEvent, Workflow, now
 from .notifications import Result, credentials, render, send
 from .youtube import Upload
 
@@ -22,23 +23,45 @@ def stamp() -> str:
     return now().isoformat() + "Z"
 
 
-def create_execution(db: Session, workflow: Workflow, event: VideoEvent) -> Execution:
+def create_execution(db: Session, workflow: Workflow, event: VideoEvent, settings: Settings | None = None,
+                     workspace: DemoWorkspace | None = None) -> Execution:
+    destinations = list(db.scalars(select(Destination).where(
+        Destination.workflow_id == workflow.id, Destination.enabled.is_(True),
+    )))
+    steps = {}
+    if workspace and settings:
+        destinations = [dest for dest in destinations if dest.platform in settings.demo_destinations]
+        reason = (demo.reserve_delivery(db, settings, workspace, event) if destinations else
+                  "No preconfigured demo destination is enabled. No external notification was sent.")
+        steps[demo.DELIVERY_STEP] = {"mode": "dry_run" if reason else "live", "reason": reason}
+        if reason:
+            destinations = []
+    else:
+        destinations = [dest for dest in destinations if dest.secret]
     execution = Execution(workflow_id=workflow.id, workflow_name=workflow.name, video_event_id=event.id,
-                          template=workflow.template, steps={})
+                          template=workflow.template, steps=steps)
     db.add(execution)
     db.flush()
-    destinations = db.scalars(select(Destination).where(
-        Destination.workflow_id == workflow.id, Destination.enabled.is_(True), Destination.secret.is_not(None),
-    ))
     for dest in destinations:
         db.add(Delivery(execution_id=execution.id, destination_id=dest.id, platform=dest.platform,
                         destination_revision=dest.revision))
     return execution
 
 
-def ingest(db: Session, uploads: list[Upload], source: str) -> int:
+def ingest(db: Session, uploads: list[Upload], source: str, settings: Settings | None = None,
+           verified_demo_ids: set[str] | None = None) -> int:
     created = 0
     for upload in uploads:
+        workflows = []
+        for workflow, workspace in db.execute(select(Workflow, DemoWorkspace).outerjoin(DemoWorkspace).where(
+            Workflow.channel_id == upload.channel_id, Workflow.active.is_(True),
+        )):
+            if workspace and (not settings or not settings.public_demo_mode or not demo.monitoring(workspace)
+                              or (verified_demo_ids is not None and upload.video_id not in verified_demo_ids)):
+                continue
+            workflows.append((workflow, workspace))
+        if not workflows:
+            continue
         event = db.scalar(select(VideoEvent).where(VideoEvent.video_id == upload.video_id))
         if event is None:
             event = VideoEvent(**asdict(upload), source=source)
@@ -50,10 +73,7 @@ def ingest(db: Session, uploads: list[Upload], source: str) -> int:
             event.title = upload.title
             event.channel_name = upload.channel_name
             event.updated_at = upload.updated_at
-        workflows = db.scalars(select(Workflow).where(
-            Workflow.channel_id == upload.channel_id, Workflow.active.is_(True),
-        ))
-        for workflow in workflows:
+        for workflow, workspace in workflows:
             if (workflow.activated_at is None or event.published_at < workflow.activated_at
                     or event.video_id in workflow.baseline):
                 continue
@@ -61,13 +81,13 @@ def ingest(db: Session, uploads: list[Upload], source: str) -> int:
                 Execution.workflow_id == workflow.id, Execution.video_event_id == event.id,
             )) is not None:
                 continue
-            create_execution(db, workflow, event)
+            create_execution(db, workflow, event, settings, workspace)
             created += 1
     return created
 
 
 def sample_event(workflow: Workflow | None = None) -> VideoEvent:
-    demo_video = "aqz-KE-bpKQ"
+    demo_video = demo.SAMPLE_VIDEO
     return VideoEvent(video_id=f"test-{uuid4().hex}", channel_id=workflow.channel_id if workflow and workflow.channel_id else "",
                       channel_name=workflow.channel_name if workflow and workflow.channel_name else "Studio North",
                       title="The Making of a Moment", url=f"https://www.youtube.com/watch?v={demo_video}",
@@ -75,11 +95,12 @@ def sample_event(workflow: Workflow | None = None) -> VideoEvent:
                       published_at=now(), updated_at=now(), source="test")
 
 
-def queue_test(db: Session, workflow: Workflow) -> Execution:
+def queue_test(db: Session, workflow: Workflow, settings: Settings | None = None,
+               workspace: DemoWorkspace | None = None) -> Execution:
     event = sample_event(workflow)
     db.add(event)
     db.flush()
-    return create_execution(db, workflow, event)
+    return create_execution(db, workflow, event, settings, workspace)
 
 
 def get_deliveries(db: Session, execution_id: int) -> list[Delivery]:
@@ -94,8 +115,9 @@ def reflect(db: Session, execution: Execution):
         execution.current_step = next(d.platform for d in deliveries if d.status in PENDING)
         execution.finished_at = None
         return
-    if not statuses:
-        execution.status = "dry_run" if db.get(VideoEvent, execution.video_event_id).source == "test" else "cancelled"
+    if statuses <= {"skipped"}:
+        dry_run = demo.DELIVERY_STEP in execution.steps or db.get(VideoEvent, execution.video_event_id).source == "test"
+        execution.status = "dry_run" if dry_run else "cancelled"
     elif statuses == {"delivered"}:
         execution.status = "delivered"
     elif "delivered" in statuses:
@@ -178,18 +200,46 @@ async def process_delivery(session, client, settings: Settings, delivery_id: int
         event = db.get(VideoEvent, execution.video_event_id)
         workflow = db.get(Workflow, execution.workflow_id) if execution.workflow_id else None
         dest = db.get(Destination, delivery.destination_id) if delivery.destination_id else None
+        delivery_policy = execution.steps.get(demo.DELIVERY_STEP)
         if (workflow is None or (event.source != "test" and not workflow.active) or not dest or not dest.enabled
-                or not dest.secret or dest.revision != delivery.destination_revision):
+                or dest.revision != delivery.destination_revision):
             stop_delivery(db, delivery, "The saved destination or workflow changed before delivery.")
             return
-        try:
-            config = credentials(settings, dest)
-        except (InvalidToken, ValueError):
-            record_result(db, delivery, Result("failed", "Stored credentials could not be decrypted. Reconnect the destination."))
-            return
+        message = execution.message
+        if delivery_policy:
+            workspace = db.scalar(select(DemoWorkspace).where(DemoWorkspace.workflow_id == workflow.id))
+            if not workspace or workspace.expires_at <= now() or (event.source != "test" and not demo.monitoring(workspace)):
+                stop_delivery(db, delivery, "Demo monitoring or the workspace expired before delivery.")
+                return
+            config = settings.demo_destinations.get(delivery.platform)
+            reason = None
+            if not settings.public_demo_mode or not settings.demo_live_delivery_enabled:
+                reason = demo.LIVE_OFF
+            elif not config:
+                reason = "The demo destination is no longer configured."
+            if reason:
+                delivery.status, delivery.error = "skipped", reason
+                if all(item.status == "skipped" for item in get_deliveries(db, execution.id)):
+                    execution.steps = {**execution.steps, demo.DELIVERY_STEP: {"mode": "dry_run", "reason": reason}}
+                reflect(db, execution)
+                return
+            event, message = demo.announcement(event)
+        else:
+            if not dest.secret:
+                stop_delivery(db, delivery, "The saved destination or workflow changed before delivery.")
+                return
+            try:
+                config = credentials(settings, dest)
+            except (InvalidToken, ValueError):
+                record_result(db, delivery, Result("failed", "Stored credentials could not be decrypted. Reconnect the destination."))
+                return
         delivery.status = "sending"
         execution.current_step = delivery.platform
         execution.status = "running"
-    result = await send(client, delivery.platform, config, event, execution.message)
+    result = await send(client, delivery.platform, config, event, message)
+    if delivery_policy and result.status == "retrying":
+        result = Result("failed", result.error, http_status=result.http_status)
     with session.begin() as db:
-        record_result(db, db.get(Delivery, delivery_id), result)
+        delivery_row = db.get(Delivery, delivery_id)
+        if delivery_row is not None and delivery_row.execution_id == execution.id and delivery_row.status == "sending":
+            record_result(db, delivery_row, result)

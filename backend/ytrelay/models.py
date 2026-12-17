@@ -105,3 +105,24 @@ class Preference(Base):
     poll_interval_minutes: Mapped[int] = mapped_column(Integer)
     default_template: Mapped[str] = mapped_column(Text)
     last_poll_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class DemoWorkspace(Base):
+    __tablename__ = "demo_workspaces"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    workflow_id: Mapped[int] = mapped_column(ForeignKey("workflows.id", ondelete="CASCADE"), unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    monitoring_until: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class DemoLiveRun(Base):
+    __tablename__ = "demo_live_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    session_id: Mapped[str] = mapped_column(String(64), index=True)
+    synthetic: Mapped[bool] = mapped_column(Boolean)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, index=True)
+
+
+class DemoTopic(Base):
+    __tablename__ = "demo_topics"
+    channel_id: Mapped[str] = mapped_column(ForeignKey("subscriptions.channel_id", ondelete="CASCADE"), primary_key=True)

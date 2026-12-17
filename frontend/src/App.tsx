@@ -1,13 +1,13 @@
 import {
   ArrowRight, ChevronRight, CircleHelp, FolderOpen, History, Link2, LoaderCircle, LockKeyhole,
-  Pencil, Plus, Power, Save, Settings2, Workflow as WorkflowIcon, X,
+  Pencil, Plus, Power, RotateCcw, Save, Settings2, Workflow as WorkflowIcon, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, setToken } from './api'
 import Flow from './Flow'
 import Inspector from './Inspector'
-import { HistoryPage, IntegrationsPage, RunDialog, SettingsPage, WorkflowsPage } from './Pages'
+import { HistoryPage, IntegrationsPage, Page, RunDialog, SettingsPage, WorkflowsPage } from './Pages'
 import type { Credentials, Execution, Layout, NodeId, Platform, Preferences, Workflow } from './model'
 import { blank, isPending, platforms } from './model'
 import { Badge, Button, Label, Logo } from './ui'
@@ -23,7 +23,8 @@ type Route = typeof routes[number]['id']
 const starterTemplate = 'New on YouTube: {{video_title}} by {{channel_name}}!\n\nWatch here: {{video_url}}'
 const sessionWorkflow = 'ytrelay-open-workflow'
 function currentRoute(): Route {
-  return routes.find(route => route.id === location.hash.slice(1))?.id ?? 'builder'
+  const segment = location.hash.slice(1) || location.pathname.split('/')[1]
+  return routes.find(route => route.id === segment)?.id ?? 'builder'
 }
 
 export default function App() {
@@ -46,8 +47,19 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const initializedRef = useRef(false)
   const titleInput = useRef<HTMLInputElement>(null)
+  const publicDemo = preferences?.public_demo === true
+  const workspaceWorkflows = publicDemo ? [workflow] : workflows
 
   const loadWorkspace = useCallback(async (signal?: AbortSignal) => {
+    if (await api.mode(signal)) {
+      const { workflow, settings } = await api.demoWorkspace(signal)
+      setWorkflow(workflow)
+      setPreferences(settings)
+      setAuth(false)
+      initializedRef.current = true
+      setInitialized(true)
+      return
+    }
     const [saved, settings] = await Promise.all([api.workflows(signal), api.settings(signal)])
     setWorkflows(saved)
     setPreferences(settings)
@@ -87,6 +99,7 @@ export default function App() {
         const status = await api.workflow(workflowId!, controller.signal)
         setWorkflow(previous => previous.id === workflowId ? {
           ...previous, active: status.active, subscription: status.subscription, last_execution: status.last_execution,
+          monitoring_until: status.monitoring_until,
         } : previous)
         if (status.last_execution) {
           const next = await api.run(status.last_execution.id, controller.signal)
@@ -97,9 +110,9 @@ export default function App() {
       } finally { inFlight = false }
     }
     void refresh()
-    const timer = monitoring ? window.setInterval(() => void refresh(), 740) : undefined
+    const timer = monitoring ? window.setInterval(() => void refresh(), isPending(execution?.status) ? 740 : 2500) : undefined
     return () => { controller.abort(); window.clearInterval(timer) }
-  }, [workflowId, monitoring, auth])
+  }, [workflowId, monitoring, execution?.status, auth])
 
   useEffect(() => {
     if (!notice) return
@@ -111,7 +124,7 @@ export default function App() {
     setRoute(next)
     setError('')
     if (location.hash.slice(1) !== next) location.hash = next
-    if (next === 'workflows' || next === 'integrations' || next === 'settings') {
+    if (initializedRef.current && !publicDemo && (next === 'workflows' || next === 'integrations' || next === 'settings')) {
       loadWorkspace().catch((err: Error) => setError(err.message))
     }
   }
@@ -198,9 +211,10 @@ export default function App() {
       const saved = workflow.active ? workflow : await persist()
       const updated = await api.activate(saved.id!, !workflow.active)
       setWorkflow(previous => workflow.active
-        ? { ...previous, active: updated.active, subscription: updated.subscription, last_execution: updated.last_execution }
+        ? { ...previous, active: updated.active, subscription: updated.subscription, last_execution: updated.last_execution, monitoring_until: updated.monitoring_until }
         : updated)
-      setNotice(updated.active ? 'Workflow active. Waiting for Google to verify WebSub.' : 'Workflow deactivated.')
+      if (!updated.active) setNotice(publicDemo ? 'Monitoring stopped.' : 'Workflow deactivated.')
+      else setNotice(updated.subscription.status === 'subscribed' ? 'WebSub is subscribed.' : 'Waiting for Google to verify WebSub.')
     })
   }
 
@@ -210,7 +224,8 @@ export default function App() {
       const run = await api.test(saved.id!)
       setExecution(run)
       setWorkflow(previous => ({ ...previous, last_execution: run }))
-      setNotice(platforms.some(platform => saved.destinations[platform].configured && saved.destinations[platform].enabled)
+      if (run.demo_delivery) setNotice(run.demo_delivery.reason || 'Synthetic test queued for live demo delivery.')
+      else setNotice(platforms.some(platform => saved.destinations[platform].configured && saved.destinations[platform].enabled)
         ? 'Synthetic test queued.' : 'Dry run queued. No notifications will be sent.')
     })
   }
@@ -248,6 +263,17 @@ export default function App() {
     })
   }
 
+  function resetDemo() {
+    if (!window.confirm('Reset your demo workflow and clear its execution history?')) return
+    void perform(async () => {
+      const { workflow, settings } = await api.resetDemo()
+      setPreferences(settings)
+      setOpenRun(null)
+      assign(workflow)
+      setNotice('Demo workspace reset.')
+    })
+  }
+
   const title = routes.find(item => item.id === route)?.label
   useEffect(() => { document.title = `ytRelay — ${title}` }, [title])
 
@@ -265,7 +291,8 @@ export default function App() {
       <header className="topbar">
         <button className="wordmark" onClick={() => navigate('builder')}>yt<span>Relay</span></button>
         <div className="topbar-divider" /><span className="breadcrumb-root">Workspace</span><ChevronRight size={14} /><span className="breadcrumb-current">{title}</span>
-        <div className="topbar-tagline">Publish once. Notify everywhere.</div>
+        {publicDemo ? <div className="topbar-demo"><Badge status="configured">Public Demo</Badge></div>
+          : <div className="topbar-tagline">Publish once. Notify everywhere.</div>}
       </header>
       {auth ? <main className="auth-screen"><form className="auth-form" onSubmit={signIn}>
         <div className="auth-icon"><LockKeyhole size={24} /></div><h1>Unlock your workspace</h1>
@@ -274,7 +301,8 @@ export default function App() {
         <Label htmlFor="access-token">Workspace access token</Label>
         <input id="access-token" type="password" autoComplete="off" autoFocus required value={token} onChange={event => setTokenInput(event.target.value)} />
         <Button variant="default" disabled={busy}>Open workspace <ArrowRight size={16} /></Button>
-      </form></main> : route === 'builder' ? <>
+      </form></main> : !initialized && route !== 'builder' ? <div className="page">{error || 'Loading workspace…'}</div>
+        : route === 'builder' ? <>
         <header className="workflow-header">
           <div className="workflow-identity"><div className="workflow-icon"><WorkflowIcon size={21} /></div><div>
             <div className="title-row"><input ref={titleInput} aria-label="Workflow name" className="workflow-title"
@@ -287,10 +315,10 @@ export default function App() {
               <span>{dirty ? 'Unsaved changes' : workflow.id ? 'Saved to workspace' : 'New workflow'}</span></div>
           </div></div>
           <div className="header-actions">
-            <Button title="New workflow" aria-label="New workflow" className="new-button" onClick={newWorkflow} disabled={busy || loading}><Plus size={17} /></Button>
+            {!publicDemo && <Button title="New workflow" aria-label="New workflow" className="new-button" onClick={newWorkflow} disabled={busy || loading}><Plus size={17} /></Button>}
             <Button onClick={save} disabled={busy || loading || (!dirty && workflow.id !== null)}><Save size={16} /><span>Save workflow</span></Button>
             <Button variant={workflow.active ? 'outline' : 'default'} onClick={activate} disabled={busy || loading}>
-              <Power size={16} />{workflow.active ? 'Deactivate' : 'Activate'}</Button>
+              <Power size={16} />{publicDemo ? (workflow.active ? 'Stop monitoring' : 'Start monitoring') : (workflow.active ? 'Deactivate' : 'Activate')}</Button>
           </div>
         </header>
         <main className="builder">
@@ -300,9 +328,14 @@ export default function App() {
             busy={busy || loading} error={error} resolve={resolve} clearChannel={clearChannel} updateTemplate={changeTemplate}
             updateCredentials={changeCredentials} toggle={setPlatform} test={testConnection} />
         </main>
-      </> : route === 'workflows' ? <WorkflowsPage workflows={workflows} error={error} add={newWorkflow} edit={edit} remove={remove} busy={busy} />
+      </> : route === 'workflows' ? <WorkflowsPage workflows={workspaceWorkflows} error={error} add={newWorkflow} edit={edit} remove={remove} busy={busy} publicDemo={publicDemo} />
         : route === 'history' ? <HistoryPage openRun={setOpenRun} refreshKey={refreshKey} />
-        : route === 'integrations' ? <IntegrationsPage workflows={workflows} edit={edit} add={newWorkflow} preferences={preferences} />
+        : route === 'integrations' ? <IntegrationsPage workflows={workspaceWorkflows} edit={edit} add={newWorkflow} preferences={preferences} />
+        : publicDemo ? <Page title="Demo workspace" description={`Workspaces expire after ${preferences.session_ttl_minutes} minutes without edits or actions. Monitoring lasts up to ${preferences.session_ttl_minutes} minutes per activation.`}>
+          {error && <div className="inline-error" role="alert">{error}</div>}
+          <p>{preferences.live_delivery_enabled ? 'Live demo delivery uses a fixed announcement and is subject to quotas.' : 'Live demo delivery is off. Runs show a dry-run preview.'}</p>
+          <Button onClick={resetDemo} disabled={busy}><RotateCcw size={16} />Reset Demo Workspace</Button>
+        </Page>
         : preferences ? <SettingsPage preferences={preferences} busy={busy} error={error} save={values => void perform(async () => {
           setPreferences(await api.saveSettings(values)); setNotice('Settings saved.')
           if (workflow.id === null && !dirty) setWorkflow(blank(values.default_template))

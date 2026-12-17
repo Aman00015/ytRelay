@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: ytrelay
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PUBLIC_DEMO_MODE
+        value: 'true'
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: ENCRYPTION_KEY
+        sync: false

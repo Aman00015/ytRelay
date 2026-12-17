@@ -17,12 +17,12 @@ export function Page({ title, description, actions, children }: {
 
 type WorkflowPageProps = {
   workflows: Workflow[]; error: string; add: () => void; edit: (workflow: Workflow, platform?: Platform) => void
-  remove: (workflow: Workflow) => void; busy: boolean
+  remove: (workflow: Workflow) => void; busy: boolean; publicDemo?: boolean
 }
 
-export function WorkflowsPage({ workflows, error, add, edit, remove, busy }: WorkflowPageProps) {
+export function WorkflowsPage({ workflows, error, add, edit, remove, busy, publicDemo }: WorkflowPageProps) {
   return <Page title="Saved workflows" description="Manage the channels and destinations in your release automations."
-    actions={<Button variant="default" onClick={add}><Plus size={17} /> New workflow</Button>}>
+    actions={!publicDemo && <Button variant="default" onClick={add}><Plus size={17} /> New workflow</Button>}>
     {error && <div className="inline-error">{error}</div>}
     {!workflows.length ? <Empty title="No saved workflows" action={<Button onClick={add}><Plus size={15} /> Create workflow</Button>}>
       Set up a YouTube trigger and connect your first destination.
@@ -38,7 +38,7 @@ export function WorkflowsPage({ workflows, error, add, edit, remove, busy }: Wor
           {workflow.active && <Badge status={workflow.subscription.status} />}</div></td>
         <td>{dateLabel(workflow.last_execution?.created_at)}</td>
         <td><div className="row-actions"><Button onClick={() => edit(workflow)}>Edit <ArrowRight size={14} /></Button>
-          <Button variant="ghost" aria-label={`Delete ${workflow.name}`} title="Delete workflow" disabled={busy} onClick={() => remove(workflow)}><Trash2 size={15} /></Button>
+          {!publicDemo && <Button variant="ghost" aria-label={`Delete ${workflow.name}`} title="Delete workflow" disabled={busy} onClick={() => remove(workflow)}><Trash2 size={15} /></Button>}
         </div></td>
       </tr>)}</tbody>
     </table></div>}
@@ -105,7 +105,8 @@ export function IntegrationsPage({ workflows, edit, add, preferences }: Pick<Wor
 }) {
   const [selected, setSelected] = useState<number | null>(null)
   const workflow = workflows.find(item => item.id === selected) || workflows[0]
-  return <Page title="Integrations" description="Connect the services that publish and receive your release announcements."
+  const publicDemo = preferences?.public_demo
+  return <Page title="Integrations" description={publicDemo ? 'Manage the destinations enabled in your demo workflow.' : 'Connect the services that publish and receive your release announcements.'}
     actions={workflows.length > 0 ? <select className="workflow-select" aria-label="Workflow for integration settings" value={workflow?.id ?? ''} onChange={event => setSelected(Number(event.target.value))}>
       {workflows.map(item => <option key={item.id} value={item.id ?? ''}>{item.name}</option>)}
     </select> : <Button onClick={add}><Plus size={17} /> New workflow</Button>}>
@@ -118,11 +119,12 @@ export function IntegrationsPage({ workflows, edit, add, preferences }: Pick<Wor
       {platforms.map(platform => {
         const destination = workflow?.destinations[platform]
         return <article className="integration-card" key={platform}><Tile node={platform} large /><h2>{nodeInfo[platform].title}</h2>
-          <p>{platform === 'discord' ? 'Copy an incoming webhook from the channel’s Integrations settings.' : 'Create a bot in BotFather. Add it to the channel with permission to post, then enter the bot token and chat ID.'}</p>
+          <p>{publicDemo ? (destination?.configured ? 'Preconfigured demo destination' : 'Demo destination unavailable')
+            : platform === 'discord' ? 'Copy an incoming webhook from the channel’s Integrations settings.' : 'Create a bot in BotFather. Add it to the channel with permission to post, then enter the bot token and chat ID.'}</p>
           <div><Badge status={destination?.tested_at ? 'delivered' : destination?.configured ? 'configured' : 'inactive'}>
             {destination?.tested_at ? 'Test confirmed' : destination?.configured ? 'Configured' : 'Needs setup'}
           </Badge></div>
-          <Button onClick={() => workflow ? edit(workflow, platform) : add()}>{workflow ? 'Configure and test' : 'Create workflow'} <ArrowRight size={14} /></Button>
+          <Button onClick={() => workflow ? edit(workflow, platform) : add()}>{publicDemo ? 'Open destination' : workflow ? 'Configure and test' : 'Create workflow'} <ArrowRight size={14} /></Button>
         </article>
       })}
     </div>
@@ -195,11 +197,12 @@ export function RunDialog({ id, close, onRetry }: { id: number; close: () => voi
           const step = run.steps[key]
           return <li key={key}><span>{label}</span>{step ? <Badge status={step.status} /> : run.current_step === key && isPending(run.status) ? <Badge status="running" /> : <small>—</small>}</li>
         })}</ol>
-        {run.message && <><h3>{run.status === 'dry_run' ? 'Dry-run preview' : 'Announcement'}</h3><div className="run-message">{run.message}</div></>}
+        {run.message && <><h3>{run.status === 'dry_run' ? 'Dry-run preview' : run.demo_delivery ? 'Template preview' : 'Announcement'}</h3><div className="run-message">{run.message}</div></>}
         <h3>Notification delivery</h3>
+        {run.demo_delivery && <p>{run.demo_delivery.reason || 'Live demo delivery uses a fixed announcement.'}</p>}
         {platforms.map(platform => {
           const delivery = run.deliveries[platform]
-          const offered = run.workflow_id && (delivery?.status === 'failed' || delivery?.status === 'uncertain')
+          const offered = !run.demo_delivery && run.workflow_id && (delivery?.status === 'failed' || delivery?.status === 'uncertain')
           return <section key={platform} className="run-destination"><div className="run-destination-header">
             <Tile node={platform} /><strong>{nodeInfo[platform].title}</strong><Badge status={delivery?.status ?? 'skipped'} />
             {offered && <Button onClick={() => void retry(platform)} disabled={retrying !== null}><RefreshCw size={14} /> Retry</Button>}

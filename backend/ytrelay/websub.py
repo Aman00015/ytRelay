@@ -7,20 +7,28 @@ from datetime import timedelta
 import httpx
 from sqlalchemy import select
 
+from . import demo
 from .config import LEASE_SECONDS, Settings
-from .models import Subscription, Workflow, now
+from .models import DemoTopic, DemoWorkspace, Subscription, Workflow, now
 from .youtube import feed_url
 
 HUB = "https://pubsubhubbub.appspot.com/subscribe"
 logger = logging.getLogger("ytrelay.websub")
 
 
-def subscription(db, channel_id: str) -> Subscription:
+def subscription(db, channel_id: str, *, temporary: bool = False) -> Subscription:
     row = db.get(Subscription, channel_id)
     if row is None:
         row = Subscription(channel_id=channel_id, topic=feed_url(channel_id, topic=True),
                            callback_id=secrets.token_urlsafe(32), secret=secrets.token_hex(32))
         db.add(row)
+        if temporary:
+            db.flush()
+            db.add(DemoTopic(channel_id=channel_id))
+    elif not temporary:
+        marker = db.get(DemoTopic, channel_id)
+        if marker:
+            db.delete(marker)
     return row
 
 
@@ -57,6 +65,8 @@ def verify(row: Subscription, mode: str, topic: str, lease: int | None) -> bool:
 
 
 async def reconcile(session, client: httpx.AsyncClient, settings: Settings):
+    with session.begin() as db:
+        demo.expire_workspaces(db, settings)
     if not settings.public_base_url:
         return
     with session() as db:
@@ -64,12 +74,19 @@ async def reconcile(session, client: httpx.AsyncClient, settings: Settings):
     for channel_id in channels:
         with session.begin() as db:
             row = db.get(Subscription, channel_id)
-            want = db.scalar(select(Workflow.id).where(
+            owners = db.execute(select(Workflow.id, DemoWorkspace).outerjoin(DemoWorkspace).where(
                 Workflow.channel_id == channel_id, Workflow.active.is_(True),
-            ).limit(1)) is not None
+            )).all()
+            private = any(workspace is None for _, workspace in owners)
+            want = private or any(demo.monitoring(workspace) for _, workspace in owners if workspace)
             mode = "subscribe" if want else "unsubscribe"
             current = now()
-            if not want and row.status in {"polling", "unsubscribed"} and not row.pending_mode:
+            inactive = row.status in {"polling", "unsubscribed"} and not row.pending_mode
+            expired = row.expires_at and row.expires_at <= current and row.pending_mode != "subscribe"
+            demo_topic = db.get(DemoTopic, channel_id)
+            if not want and (inactive or (expired and demo_topic)):
+                if demo_topic:
+                    db.delete(row)
                 continue
             renewed = row.expires_at and row.expires_at > current
             same_intent = row.pending_mode == mode or (want and row.status in {"subscribed", "renewing"})
@@ -84,7 +101,8 @@ async def reconcile(session, client: httpx.AsyncClient, settings: Settings):
                 "hub.callback": f"{settings.public_base_url}/webhooks/youtube/{row.callback_id}",
             }
             if want:
-                fields.update({"hub.lease_seconds": str(LEASE_SECONDS), "hub.secret": row.secret})
+                lease = LEASE_SECONDS if private else int(demo.ttl(settings).total_seconds())
+                fields.update({"hub.lease_seconds": str(lease), "hub.secret": row.secret})
         try:
             response = await client.post(HUB, data=fields)
             error = None if response.is_success else f"Google hub returned HTTP {response.status_code}."

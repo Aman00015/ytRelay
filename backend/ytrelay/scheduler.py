@@ -27,7 +27,7 @@ async def drain(session, client, settings):
     await asyncio.gather(*(process_delivery(session, client, settings, delivery_id) for delivery_id in ready))
 
 
-async def poll(session, client):
+async def poll(session, client, settings=None):
     with session.begin() as db:
         pref = db.get(Preference, 1)
         if pref.last_poll_at and now() < pref.last_poll_at + timedelta(minutes=pref.poll_interval_minutes):
@@ -43,13 +43,34 @@ async def poll(session, client):
             logger.warning("poll channel=%s error=%s", channel_id, exc)
             continue
         with session.begin() as db:
-            ingest(db, feed.uploads, "rss")
+            ingest(db, feed.uploads, "rss", settings)
 
 
 def start_scheduler(session, client, settings):
     scheduler = AsyncIOScheduler(timezone="UTC", job_defaults={"max_instances": 1, "coalesce": True})
-    scheduler.add_job(drain, "interval", seconds=0.75, args=(session, client, settings))
-    scheduler.add_job(poll, "interval", seconds=15, args=(session, client))
-    scheduler.add_job(reconcile, "interval", seconds=4, args=(session, client, settings))
+    running = set()
+
+    async def run(job):
+        task = asyncio.current_task()
+        running.add(task)
+        try:
+            await job(session, client, settings)
+        finally:
+            running.discard(task)
+
+    scheduler.add_job(run, "interval", id="delivery", seconds=0.75, args=(drain,))
+    scheduler.add_job(run, "interval", id="rss", seconds=15, args=(poll,))
+    scheduler.add_job(run, "interval", id="websub", seconds=4, args=(reconcile,))
     scheduler.start()
-    return scheduler
+    return scheduler, running
+
+
+async def stop_scheduler(scheduler, running):
+    scheduler.pause()
+    await asyncio.sleep(0)
+    if running:
+        await asyncio.wait(running, timeout=10)
+    scheduler.shutdown(wait=False)
+    await asyncio.sleep(0)
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)

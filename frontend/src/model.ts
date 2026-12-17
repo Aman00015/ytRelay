@@ -9,6 +9,7 @@ export type RunSummary = { id: number; status: string; created_at: string }
 export type Workflow = {
   id: number | null; name: string; channel_id: string | null; channel_name: string | null
   template: string; active: boolean; layout: Layout; subscription: Subscription
+  monitoring_until?: string | null
   destinations: Record<Platform, Destination>; last_execution: RunSummary | null
 }
 export type WorkflowInput = Pick<Workflow, 'name' | 'channel_id' | 'template' | 'layout'> & {
@@ -24,10 +25,12 @@ export type Execution = RunSummary & {
   source: 'test' | 'websub' | 'rss'; synthetic: boolean; current_step: string; message: string | null
   steps: Record<string, { status: string; at: string }>; finished_at: string | null
   deliveries: Partial<Record<Platform, Delivery>>
+  demo_delivery?: { mode: 'dry_run' | 'live'; reason: string | null } | null
 }
 export type Preferences = {
   poll_interval_minutes: number; default_template: string; last_poll_at: string | null
   websub_available: boolean; handle_lookup: boolean
+  public_demo?: boolean; live_delivery_enabled?: boolean; session_ttl_minutes?: number
 }
 export type ResolvedChannel = { channel_id: string; channel_name: string; recent_uploads: number }
 

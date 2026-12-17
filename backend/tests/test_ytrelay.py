@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -11,10 +12,11 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from ytrelay import discord, telegram
-from ytrelay.config import DEFAULT_TEMPLATE, Settings
+from ytrelay.config import DEFAULT_TEMPLATE, DEMO_EXAMPLE_CHANNEL_ID, Settings
+from ytrelay.demo import COOKIE
 from ytrelay.events import sample_event
 from ytrelay.main import create_app
-from ytrelay.models import Delivery, Destination, Preference, Subscription, VideoEvent, now
+from ytrelay.models import Delivery, DemoWorkspace, Destination, Preference, Subscription, VideoEvent, Workflow, now
 from ytrelay.scheduler import drain, poll
 from ytrelay.websub import HUB, reconcile
 from ytrelay.youtube import YouTubeError, feed_url, parse_channel, parse_feed
@@ -353,3 +355,208 @@ def test_admin_apis_require_authentication_and_connection_test_is_labelled(rig):
     assert client.post(f"/api/workflows/{saved['id']}/destinations/discord/test").json()["status"] == "delivered"
     assert b"[TEST]" in provider.requests[-1].content
     assert client.get(f"/api/workflows/{saved['id']}").json()["destinations"]["discord"]["tested_at"]
+
+
+@pytest.fixture
+def demo_rig(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEMO_DISCORD_WEBHOOK_URL", WEBHOOK)
+    monkeypatch.setenv("DEMO_TELEGRAM_BOT_TOKEN", BOT)
+    monkeypatch.setenv("DEMO_TELEGRAM_CHAT_ID", "-100123456789")
+    monkeypatch.setenv("DEMO_LIVE_DELIVERY_ENABLED", "true")
+    settings = Settings(_env_file=None, data_dir=tmp_path, public_base_url="https://relay.example",
+                        encryption_key=Fernet.generate_key().decode(), admin_token=TOKEN, public_demo_mode=True,
+                        youtube_api_key="", demo_max_live_runs_per_day=2, demo_max_test_runs_per_hour=1,
+                        demo_max_monitoring_subscriptions=1)
+    provider = Provider()
+    app = create_app(settings, transport=httpx.MockTransport(provider), schedule=False)
+    with TestClient(app, base_url=settings.public_base_url) as client:
+        yield client, app.state, provider
+
+
+def open_demo(client):
+    reply = client.post("/api/demo/workspace")
+    assert reply.status_code == 200, reply.text
+    return reply, reply.json()["workflow"]
+
+
+def demo_path(saved):
+    return f"/api/demo/workflows/{saved['id']}"
+
+
+def save_demo(client, saved, **changes):
+    body = {key: saved[key] for key in ("name", "channel_id", "template", "layout")}
+    return client.put(demo_path(saved), json={**body, **changes})
+
+
+def test_public_workspace_isolated_from_other_visitors_and_admin(demo_rig):
+    client, _, provider = demo_rig
+    admin = {"Authorization": f"Bearer {TOKEN}"}
+    assert client.get("/api/mode").json() == {"public_demo": True}
+    assert client.get("/api/workflows").status_code == 401
+    assert client.get("/api/settings").status_code == 401
+    assert client.put("/api/settings", json={}).status_code == 401
+    private = client.post("/api/workflows", headers=admin, json={"name": "Private", "template": DEFAULT_TEMPLATE}).json()
+    private_run = client.post(f"/api/workflows/{private['id']}/test", headers=admin).json()
+    reply, first = open_demo(client)
+    token = client.cookies.get(COOKIE)
+    assert all(flag in reply.headers["set-cookie"] for flag in ("Secure", "HttpOnly", "SameSite=strict", "Path=/"))
+    assert reply.headers["cache-control"] == "no-store"
+    assert first["channel_id"] == DEMO_EXAMPLE_CHANNEL_ID
+    assert all(destination["configured"] for destination in first["destinations"].values())
+    resolved = client.post("/api/demo/channels/resolve", json={"value": f"https://www.youtube.com/channel/{CHANNEL}"}).json()
+    assert resolved["channel_id"] == CHANNEL
+    assert provider.count("www.googleapis.com") == 0
+    edited = save_demo(client, first, channel_id=CHANNEL, layout={"youtube": {"x": 100, "y": 245}},
+                       destinations={"telegram": {"enabled": False}}).json()
+    assert edited["channel_name"] == resolved["channel_name"] and edited["layout"]["youtube"]["x"] == 100
+    assert not edited["destinations"]["telegram"]["enabled"]
+    assert save_demo(client, edited, destinations=both()).status_code == 422
+    assert save_demo(client, edited, template="a" * 4001).status_code == 422
+    assert client.get(demo_path(private)).status_code == 404
+    assert client.get(f"/api/demo/executions/{private_run['id']}").status_code == 404
+    assert client.post("/api/demo/workspace/reset", headers={"Origin": "https://outside.example"}).status_code == 403
+    assert client.post(f"{demo_path(first)}/destinations/discord/test").status_code == 404
+    run = client.post(f"{demo_path(first)}/test").json()
+    client.cookies.clear()
+    _, second = open_demo(client)
+    assert first["id"] != second["id"]
+    assert client.get(demo_path(first)).status_code == 404
+    assert save_demo(client, first, template="Attempt to edit").status_code == 404
+    assert client.post(f"{demo_path(first)}/test").status_code == 404
+    assert client.get(f"/api/demo/executions/{run['id']}").status_code == 404
+    assert client.get("/api/demo/executions").json() == []
+    assert client.get("/api/workflows", headers=admin).json()[0]["id"] == private["id"]
+    assert [row["id"] for row in client.get("/api/executions", headers=admin).json()] == [private_run["id"]]
+    client.cookies.clear()
+    client.cookies.set(COOKIE, token)
+    reset = client.post("/api/demo/workspace/reset").json()["workflow"]
+    assert reset["id"] != first["id"] and reset["channel_id"] == DEMO_EXAMPLE_CHANNEL_ID and reset["layout"] == {}
+    assert client.get("/api/demo/executions").json() == []
+    assert "hourly" in client.post(f"{demo_path(reset)}/test").json()["demo_delivery"]["reason"]
+
+
+def test_public_live_delivery_uses_fixed_payload_and_reports_provider_outcomes(demo_rig, caplog):
+    client, state, provider = demo_rig
+    provider.telegram = [(403, {"description": f"secret {BOT}"})]
+    reply, saved = open_demo(client)
+    template = "@everyone @channel https://outside.example {{video_title}}"
+    assert save_demo(client, saved, template=template).status_code == 200
+    queued = client.post(f"{demo_path(saved)}/test")
+    assert queued.status_code == 202 and queued.json()["synthetic"] is True
+    assert queued.json()["demo_delivery"] == {"mode": "live", "reason": None}
+    drain_queue(client, state)
+    result = client.get(f"/api/demo/executions/{queued.json()['id']}")
+    run = result.json()
+    assert run["status"] == "partial" and run["deliveries"]["telegram"]["status"] == "failed"
+    assert run["deliveries"]["discord"]["status"] == "delivered"
+    assert run["message"] == template.replace("{{video_title}}", "The Making of a Moment")
+    assert run["steps"]["formatter"]["status"] == "complete"
+    assert run["steps"]["websub"]["status"] == "skipped"
+    assert client.post(f"/api/demo/executions/{run['id']}/retry/telegram").status_code == 404
+    outbound = [request for request in provider.requests if request.method == "POST"]
+    assert {str(request.url).split("?")[0] for request in outbound} == {
+        WEBHOOK, f"https://api.telegram.org/bot{BOT}/sendPhoto",
+    }
+    assert all(b"[TEST]" in request.content and b"outside.example" not in request.content and b"@" not in request.content
+               for request in outbound)
+    discord_request = next(request for request in outbound if request.url.host == "discord.com")
+    assert json.loads(discord_request.content)["allowed_mentions"] == {"parse": []}
+    assert all(secret not in reply.text + queued.text + result.text + caplog.text
+               for secret in (WEBHOOK, BOT, "-100123456789", TOKEN))
+    limited = client.post(f"{demo_path(saved)}/test").json()
+    assert limited["demo_delivery"]["mode"] == "dry_run" and "hourly" in limited["demo_delivery"]["reason"]
+    drain_queue(client, state)
+    assert client.get(f"/api/demo/executions/{limited['id']}").json()["status"] == "dry_run"
+    assert provider.count("discord.com") == provider.count("api.telegram.org") == 1
+
+
+def test_kill_switch_covers_queued_and_new_executions(demo_rig):
+    client, state, provider = demo_rig
+    _, saved = open_demo(client)
+    waiting = client.post(f"{demo_path(saved)}/test").json()
+    state.settings.demo_live_delivery_enabled = False
+    dry_run = client.post(f"{demo_path(saved)}/test").json()
+    drain_queue(client, state)
+    runs = client.get("/api/demo/executions").json()
+    assert {run["id"] for run in runs} == {waiting["id"], dry_run["id"]}
+    assert all(run["status"] == "dry_run" and run["demo_delivery"]["mode"] == "dry_run"
+               and "disabled" in run["demo_delivery"]["reason"] for run in runs)
+    assert provider.requests == []
+
+
+def test_public_websub_expiry_and_global_budget_for_uploads_and_tests(demo_rig):
+    client, state, provider = demo_rig
+    state.settings.demo_max_live_runs_per_day = 1
+    _, saved = open_demo(client)
+    first_cookie = client.cookies.get(COOKIE)
+    assert save_demo(client, saved, channel_id=CHANNEL).status_code == 200
+    monitored = client.post(f"{demo_path(saved)}/activate").json()
+    assert monitored["active"] and monitored["monitoring_until"]
+    client.portal.call(reconcile, state.session, state.client, state.settings)
+    fields = parse_qs(provider.requests[-1].content.decode())
+    assert fields["hub.lease_seconds"] == ["1800"]
+    assert fields["hub.callback"][0].startswith("https://relay.example/webhooks/youtube/")
+    with state.session() as db:
+        sub = db.get(Subscription, CHANNEL)
+    assert client.get(demo_path(saved)).json()["subscription"]["status"] == "pending"
+    assert verify(client, sub).status_code == 200
+    assert client.get(demo_path(saved)).json()["subscription"]["status"] == "subscribed"
+    assert post_event(client, sub, xml()).status_code == 204
+    assert client.get("/api/demo/executions").json() == []
+    fresh = xml("testing0002", now() + timedelta(seconds=2))
+    assert post_event(client, sub, fresh, signature=False).status_code == 204
+    assert client.get("/api/demo/executions").json() == []
+    provider.feed = fresh
+    assert post_event(client, sub, fresh, signature=False).status_code == 204
+    assert post_event(client, sub, fresh).status_code == 204
+    drain_queue(client, state)
+    upload, = client.get("/api/demo/executions").json()
+    assert upload["source"] == "websub" and upload["status"] == "delivered" and not upload["synthetic"]
+    assert upload["steps"]["websub"]["status"] == "complete"
+    blocked = client.post(f"{demo_path(saved)}/test").json()
+    assert blocked["demo_delivery"]["mode"] == "dry_run" and "daily" in blocked["demo_delivery"]["reason"]
+    second_upload = xml("testing0003", now() + timedelta(seconds=3))
+    assert post_event(client, sub, second_upload).status_code == 204
+    drain_queue(client, state)
+    assert client.get("/api/demo/executions").json()[0]["status"] == "dry_run"
+    assert provider.count("discord.com") == provider.count("api.telegram.org") == 1
+    client.cookies.clear()
+    _, second = open_demo(client)
+    assert save_demo(client, second, channel_id=CHANNEL).status_code == 200
+    assert client.post(f"{demo_path(second)}/activate").status_code == 429
+    other_run = client.post(f"{demo_path(second)}/test").json()
+    assert other_run["demo_delivery"]["mode"] == "dry_run" and "daily" in other_run["demo_delivery"]["reason"]
+    client.cookies.clear()
+    client.cookies.set(COOKIE, first_cookie)
+    with state.session.begin() as db:
+        first = db.scalar(select(DemoWorkspace).where(DemoWorkspace.workflow_id == saved["id"]))
+        first.monitoring_until = now() - timedelta(seconds=1)
+    assert client.get(demo_path(saved)).json()["active"] is False
+    client.portal.call(reconcile, state.session, state.client, state.settings)
+    assert parse_qs(provider.requests[-1].content.decode())["hub.mode"] == ["unsubscribe"]
+    assert verify(client, sub, mode="unsubscribe").status_code == 200
+    client.portal.call(reconcile, state.session, state.client, state.settings)
+    with state.session.begin() as db:
+        assert db.get(Subscription, CHANNEL) is None
+        first = db.scalar(select(DemoWorkspace).where(DemoWorkspace.workflow_id == saved["id"]))
+        first.expires_at = now() - timedelta(seconds=1)
+    assert client.get("/api/demo/executions").status_code == 410
+    client.portal.call(reconcile, state.session, state.client, state.settings)
+    with state.session() as db:
+        assert db.get(Workflow, saved["id"]) is None
+    _, reopened = open_demo(client)
+    assert reopened["channel_id"] == DEMO_EXAMPLE_CHANNEL_ID
+    assert client.get("/api/demo/executions").json() == []
+
+
+def test_public_write_rate_and_request_size_limits(demo_rig, monkeypatch):
+    client, state, provider = demo_rig
+    monkeypatch.setattr("ytrelay.main.monotonic", lambda: 999.0)
+    state.settings.demo_mutations_per_minute = 2
+    _, saved = open_demo(client)
+    assert client.post(f"{demo_path(saved)}/test").status_code == 202
+    assert client.put(demo_path(saved), content=b"x" * 32769).status_code == 413
+    too_many = client.post(f"{demo_path(saved)}/test")
+    assert too_many.status_code == 429 and too_many.headers["retry-after"] == "60"
+    assert len(client.get("/api/demo/executions").json()) == 1
+    assert provider.requests == []

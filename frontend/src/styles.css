@@ -61,6 +61,7 @@ a { color: #3d6451; text-underline-offset: 3px; }
 .topbar-divider { height: 19px; width: 1px; background: #e2e7e0; margin: 0 5px 0 8px; }
 .breadcrumb-current { font-weight: 600; color: #364239; }
 .topbar-tagline { margin-left: auto; font-size: 11.5px; font-weight: 500; }
+.topbar-demo { margin-left: auto; white-space: nowrap; }
 .workflow-header { display: flex; justify-content: space-between; align-items: center; min-height: 96px; gap: 15px; padding: 14px 27px; background: white; border-bottom: 1px solid var(--line); }
 .workflow-identity { min-width: 0; display: flex; align-items: center; gap: 14px; }
 .workflow-identity > div:last-child { min-width: 0; }
@@ -185,7 +186,7 @@ a { color: #3d6451; text-underline-offset: 3px; }
 .switch-field strong { display: block; font-size: 12px; }
 .switch-field small { color: var(--muted); font-size: 10.5px; }
 .switch-field input { position: absolute; opacity: 0; width: 30px; right: 0; }
-.switch-track { position: relative; width: 32px; height: 19px; flex-shrink: 0; border-radius: 12px; background: #9da9a0; transition: background .16s; }
+.switch-track { position: relative; width: 32px; height: 19px; flex-shrink: 0; border-radius: 12px; background: #9da9a0; transition: background .16s; pointer-events: none; }
 .switch-track::after { content: ""; position: absolute; left: 3px; top: 3px; width: 13px; height: 13px; border-radius: 50%; background: white; transition: transform .16s; }
 .switch-field input:checked + .switch-track { background: #4f7a5c; }
 .switch-field input:checked + .switch-track::after { transform: translateX(13px); }

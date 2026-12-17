@@ -332,7 +332,7 @@ export default function App() {
         </header>
         <main className="builder">
           <Flow key={workflow.id ?? 'unsaved'} workflow={workflow} execution={execution} selected={selected} select={choose} setLayout={setLayout}
-            busy={busy || loading} dirty={dirty} save={save} test={runTest} openRun={setOpenRun} />
+            busy={busy || loading} dirty={dirty} save={save} test={() => runTest()} openRun={setOpenRun} />
           <Inspector workflow={workflow} preferences={preferences} selected={selected} select={choose} credentials={creds}
             busy={busy || loading} error={error} resolve={resolve} clearChannel={clearChannel} updateTemplate={changeTemplate}
             updateCredentials={changeCredentials} toggle={setPlatform} test={testConnection} />
